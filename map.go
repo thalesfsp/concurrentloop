@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"runtime"
 	"slices"
@@ -16,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thalesfsp/customerror"
+	"github.com/thalesfsp/customerror/v2"
 	"github.com/thalesfsp/randomness"
 	"github.com/thalesfsp/sypl/v2"
 	"github.com/thalesfsp/sypl/v2/level"
@@ -24,7 +25,7 @@ import (
 )
 
 // Map logger.
-var mapLogger = sypl.NewDefault(Name, level.None).New("map")
+var mapLogger = sypl.NewDefault(Name, level.None).New("map").SetFastGate(true)
 
 //////
 // Vars, consts, and types.
@@ -115,7 +116,7 @@ func mapOptions(opts []Func) Option {
 // Map processes each element in a slice concurrently using the provided function.
 // Returns a slice of results and any errors that occurred during processing.
 //
-//nolint:gomnd,gocognit,mnd
+//nolint:gomnd,gocognit
 func Map[T any, Result any](
 	ctx context.Context,
 	items []T,
@@ -137,6 +138,21 @@ func Map[T any, Result any](
 
 	o := mapOptions(opts)
 
+	var rdmn *randomness.Randomness
+
+	if hasRandomDelay(o) {
+		r, err := randomness.New(o.RandomDelayTimeMin, o.RandomDelayTimeMax, defaultRandomnessPrecision, false)
+		if err != nil {
+			return nil, []error{err}
+		}
+
+		rdmn = r
+	}
+
+	if o.WaitOnCancel && (len(items) == 1 || o.BatchSize <= 1) && rdmn == nil && o.Writer == nil && o.Limit == 0 {
+		return mapInline(ctx, items, f, o)
+	}
+
 	sem := semaphore.NewWeighted(int64(o.BatchSize))
 
 	wg := &sync.WaitGroup{}
@@ -152,22 +168,15 @@ func Map[T any, Result any](
 		resultTracker uint64 = 1
 	)
 
-	var rdmn *randomness.Randomness
-
-	if o.RandomDelayTimeMin != 0 || o.RandomDelayTimeMax != 0 &&
-		o.RandomDelayTimeMin < o.RandomDelayTimeMax && o.RandomDelayTimeDuration != 0 {
-		r, err := randomness.New(o.RandomDelayTimeMin, o.RandomDelayTimeMax, 3, false)
-		if err != nil {
-			return nil, []error{err}
-		}
-
-		rdmn = r
+	runCtx, cancel := newRunContext(ctx, o.FailFast)
+	if cancel != nil {
+		defer cancel()
 	}
 
 indexLoop:
 	for index := range items {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			// Context canceled, stop launching new goroutines.
 			break indexLoop
 		default:
@@ -175,43 +184,37 @@ indexLoop:
 		}
 
 		// Randomness handling.
-		if rdmn != nil {
-			n, err := rdmn.Generate()
-			if err != nil {
-				return nil, []error{err}
-			}
-
-			dS := time.Duration(n) * o.RandomDelayTimeDuration
-
-			mapLogger.Tracelnf("go routine %d is waiting for %v", index, dS)
-
-			time.Sleep(dS)
+		err := sleepRandomDelay(rdmn, o.RandomDelayTimeDuration, fmt.Sprintf("go routine %d", index))
+		if err != nil {
+			return nil, []error{err}
 		}
 
 		// Limit handling.
-		if o.Limit > 0 {
-			if atomic.LoadUint64(&resultTracker) > uint64(o.Limit) {
-				break indexLoop
-			}
+		if o.Limit > 0 && atomic.LoadUint64(&resultTracker) > uint64(o.Limit) {
+			break indexLoop
 		}
 
 		// Context error handling.
-		if ctx.Err() != nil {
-			errMutex.Lock()
+		if runCtx.Err() != nil {
+			if !o.FailFast || ctx.Err() != nil {
+				errMutex.Lock()
 
-			errs = append(errs, customerror.New(fmt.Sprintf(`context errored before mapping "%+v"`, items[index])))
-			errMutex.Unlock()
+				errs = append(errs, customerror.New(mapCtxErroredMsg(o.RedactItemInError, index, items[index])))
+				errMutex.Unlock()
+			}
 
 			break indexLoop
 		}
 
 		// Semaphore handling.
-		err := sem.Acquire(ctx, 1)
+		err = sem.Acquire(runCtx, 1)
 		if err != nil {
-			errMutex.Lock()
+			if !o.FailFast || ctx.Err() != nil {
+				errMutex.Lock()
 
-			errs = append(errs, customerror.New(fmt.Sprintf(`context timeout before mapping "%+v"`, items[index])))
-			errMutex.Unlock()
+				errs = append(errs, customerror.New(mapCtxTimeoutMsg(o.RedactItemInError, index, items[index])))
+				errMutex.Unlock()
+			}
 
 			break indexLoop
 		}
@@ -226,8 +229,12 @@ indexLoop:
 			defer sem.Release(1)
 			defer wg.Done()
 
-			mapWorker(ctx, index, items, f, o, results, &errs, &errMutex, &resMutex, &resultTracker)
+			mapWorker(runCtx, index, items, f, o, cancel, results, &errs, &errMutex, &resMutex, &resultTracker)
 		}(index)
+	}
+
+	if o.WaitOnCancel {
+		return finishWaitOnCancelMap(ctx, wg, o, results, &errs, &errMutex)
 	}
 
 	// Wait for all worker goroutines OR the caller's context to fire,
@@ -286,6 +293,224 @@ indexLoop:
 	return RemoveZeroValues(o.RemoveZeroValues, results), nil
 }
 
+const defaultRandomnessPrecision = 3
+
+func hasRandomDelay(o Option) bool {
+	return (o.RandomDelayTimeMin != 0 || o.RandomDelayTimeMax != 0) &&
+		o.RandomDelayTimeMin < o.RandomDelayTimeMax &&
+		o.RandomDelayTimeDuration != 0
+}
+
+func sleepRandomDelay(rdmn *randomness.Randomness, unit time.Duration, label string) error {
+	if rdmn == nil {
+		return nil
+	}
+
+	n, err := rdmn.Generate()
+	if err != nil {
+		return err
+	}
+
+	dS := time.Duration(n) * unit
+
+	mapLogger.Tracelnf("%s is waiting for %v", label, dS)
+
+	time.Sleep(dS)
+
+	return nil
+}
+
+func newRunContext(ctx context.Context, failFast bool) (context.Context, context.CancelFunc) {
+	if failFast {
+		return context.WithCancel(ctx)
+	}
+
+	return ctx, nil
+}
+
+func finishWaitOnCancelMap[Result any](
+	ctx context.Context,
+	wg *sync.WaitGroup,
+	o Option,
+	results []Result,
+	errs *[]error,
+	errMutex *sync.Mutex,
+) ([]Result, Errors) {
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		errMutex.Lock()
+
+		*errs = append([]error{ctx.Err()}, *errs...)
+		errMutex.Unlock()
+	}
+
+	if len(*errs) > 0 {
+		return RemoveZeroValues(o.RemoveZeroValues, results), *errs
+	}
+
+	return RemoveZeroValues(o.RemoveZeroValues, results), nil
+}
+
+func writeJSONLine(
+	w io.Writer,
+	res any,
+	cancel context.CancelFunc,
+	errs *[]error,
+	errMutex *sync.Mutex,
+) bool {
+	if w == nil {
+		return true
+	}
+
+	resBytes, err := json.Marshal(res)
+	if err != nil {
+		return true
+	}
+
+	_, writeErr := w.Write(append(resBytes, '\n'))
+	if writeErr == nil {
+		return true
+	}
+
+	errMutex.Lock()
+
+	*errs = append(*errs, customerror.New(
+		"failed to write result to writer",
+		customerror.WithError(writeErr),
+		customerror.WithTag(Name),
+	))
+
+	if cancel != nil {
+		cancel()
+	}
+
+	errMutex.Unlock()
+
+	return false
+}
+
+func writeMapMFinalResults[Result any](
+	o Option,
+	results []Result,
+	errs *[]error,
+	errMutex *sync.Mutex,
+) {
+	if o.Writer == nil {
+		return
+	}
+
+	finalResults := RemoveZeroValues(o.RemoveZeroValues, results)
+
+	resultsBytes, err := json.Marshal(finalResults)
+	if err != nil {
+		return
+	}
+
+	_, writeErr := o.Writer.Write(resultsBytes)
+	if writeErr != nil {
+		errMutex.Lock()
+
+		*errs = append(*errs, customerror.New(
+			"failed to write final results to writer",
+			customerror.WithError(writeErr),
+			customerror.WithTag(Name),
+		))
+		errMutex.Unlock()
+	}
+}
+
+func mapFailedMsg[T any](redact bool, index int, item T) string {
+	if redact {
+		return fmt.Sprintf("failed mapping, on item index %d", index)
+	}
+
+	return fmt.Sprintf("failed mapping, on item %+v", item)
+}
+
+func mapCtxErroredMsg[T any](redact bool, index int, item T) string {
+	if redact {
+		return fmt.Sprintf("context errored before mapping item index %d", index)
+	}
+
+	return fmt.Sprintf(`context errored before mapping "%+v"`, item)
+}
+
+func mapCtxTimeoutMsg[T any](redact bool, index int, item T) string {
+	if redact {
+		return fmt.Sprintf("context timeout before mapping item index %d", index)
+	}
+
+	return fmt.Sprintf(`context timeout before mapping "%+v"`, item)
+}
+
+func mapMFailedMsg(redact bool, key string) string {
+	if redact {
+		return "failed mapping, redacted key"
+	}
+
+	return fmt.Sprintf("failed mapping, key %+v", key)
+}
+
+func mapMCtxErroredMsg(redact bool, key string) string {
+	if redact {
+		return "context errored before mapping redacted key"
+	}
+
+	return fmt.Sprintf(`context errored before mapping "%+v"`, key)
+}
+
+func mapMCtxTimeoutMsg(redact bool, key string) string {
+	if redact {
+		return "context timeout before mapping redacted key"
+	}
+
+	return fmt.Sprintf(`context timeout before mapping "%+v"`, key)
+}
+
+func mapInline[T any, Result any](
+	ctx context.Context,
+	items []T,
+	f MapFunc[T, Result],
+	o Option,
+) ([]Result, Errors) {
+	results := make([]Result, len(items))
+
+	var errs []error
+
+	for index := range items {
+		err := ctx.Err()
+		if err != nil {
+			errs = append([]error{err}, errs...)
+
+			break
+		}
+
+		res, err := f(ctx, items[index])
+		if err != nil {
+			errs = append(errs, customerror.New(
+				mapFailedMsg(o.RedactItemInError, index, items[index]),
+				customerror.WithError(err),
+				customerror.WithTag(Name),
+			))
+
+			if o.FailFast {
+				break
+			}
+
+			continue
+		}
+
+		results[index] = res
+	}
+
+	if len(errs) > 0 {
+		return RemoveZeroValues(o.RemoveZeroValues, results), errs
+	}
+
+	return RemoveZeroValues(o.RemoveZeroValues, results), nil
+}
+
 // mapWorker runs the body of a single Map goroutine: it invokes f on
 // items[index] and records the result (indexed write) or error under the
 // appropriate mutex. Extracted verbatim from Map's per-item closure so the
@@ -300,6 +525,7 @@ func mapWorker[T any, Result any](
 	items []T,
 	f MapFunc[T, Result],
 	o Option,
+	cancel context.CancelFunc,
 	results []Result,
 	errs *[]error,
 	errMutex *sync.Mutex,
@@ -321,10 +547,14 @@ func mapWorker[T any, Result any](
 		defer errMutex.Unlock()
 
 		*errs = append(*errs, customerror.New(
-			fmt.Sprintf("failed mapping, on item %+v", items[index]),
+			mapFailedMsg(o.RedactItemInError, index, items[index]),
 			customerror.WithError(err),
 			customerror.WithTag(Name),
 		))
+
+		if cancel != nil {
+			cancel()
+		}
 
 		return
 	}
@@ -335,49 +565,39 @@ func mapWorker[T any, Result any](
 		defer errMutex.Unlock()
 
 		*errs = append(*errs, customerror.New(
-			fmt.Sprintf("failed mapping, on item %+v", items[index]),
+			mapFailedMsg(o.RedactItemInError, index, items[index]),
 			customerror.WithError(fmt.Errorf("result index %v out of range", index)),
 			customerror.WithTag(Name),
 		))
 
+		if cancel != nil {
+			cancel()
+		}
+
 		return
 	}
 
-	// Check limit.
+	resMutex.Lock()
 	if o.Limit > 0 {
 		if atomic.LoadUint64(resultTracker) > uint64(o.Limit) {
+			resMutex.Unlock()
+
 			return
 		}
 	}
 
-	resMutex.Lock()
 	results[index] = res
 
+	atomic.AddUint64(resultTracker, 1)
+
 	// Write to writer if specified.
-	if o.Writer != nil {
-		resBytes, err := json.Marshal(res)
-		if err == nil {
-			_, writeErr := o.Writer.Write(append(resBytes, '\n'))
-			if writeErr != nil {
-				errMutex.Lock()
+	if !writeJSONLine(o.Writer, res, cancel, errs, errMutex) {
+		resMutex.Unlock()
 
-				*errs = append(*errs, customerror.New(
-					"failed to write result to writer",
-					customerror.WithError(writeErr),
-					customerror.WithTag(Name),
-				))
-
-				errMutex.Unlock()
-				resMutex.Unlock()
-
-				return
-			}
-		}
+		return
 	}
 
 	resMutex.Unlock()
-
-	atomic.AddUint64(resultTracker, 1)
 }
 
 // waitForWaitGroupOrCtx blocks until wg.Wait returns or ctx is canceled.
@@ -412,7 +632,7 @@ func waitForWaitGroupOrCtx(ctx context.Context, wg *sync.WaitGroup) error {
 // MapM processes each key-value pair in a map concurrently using the provided function.
 // Returns a slice of results and any errors that occurred during processing.
 //
-//nolint:gomnd,gocognit,mnd
+//nolint:gomnd,gocognit
 func MapM[T any, Result any](
 	ctx context.Context,
 	itemsMap map[string]T,
@@ -434,6 +654,17 @@ func MapM[T any, Result any](
 
 	o := mapOptions(opts)
 
+	var rdmn *randomness.Randomness
+
+	if hasRandomDelay(o) {
+		r, err := randomness.New(o.RandomDelayTimeMin, o.RandomDelayTimeMax, defaultRandomnessPrecision, false)
+		if err != nil {
+			return nil, []error{err}
+		}
+
+		rdmn = r
+	}
+
 	sem := semaphore.NewWeighted(int64(o.BatchSize))
 
 	wg := &sync.WaitGroup{}
@@ -449,23 +680,15 @@ func MapM[T any, Result any](
 		resultTracker uint64 = 1
 	)
 
-	var rdmn *randomness.Randomness
-
-	if (o.RandomDelayTimeMin != 0 || o.RandomDelayTimeMax != 0) &&
-		o.RandomDelayTimeMin < o.RandomDelayTimeMax &&
-		o.RandomDelayTimeDuration != 0 {
-		r, err := randomness.New(o.RandomDelayTimeMin, o.RandomDelayTimeMax, 3, false)
-		if err != nil {
-			return nil, []error{err}
-		}
-
-		rdmn = r
+	runCtx, cancel := newRunContext(ctx, o.FailFast)
+	if cancel != nil {
+		defer cancel()
 	}
 
 keyLoop:
 	for key, item := range itemsMap {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			// Context canceled, stop launching new goroutines.
 			break keyLoop
 		default:
@@ -473,24 +696,14 @@ keyLoop:
 		}
 
 		// Randomness handling.
-		if rdmn != nil {
-			n, err := rdmn.Generate()
-			if err != nil {
-				return nil, []error{err}
-			}
-
-			dS := time.Duration(n) * o.RandomDelayTimeDuration
-
-			mapLogger.Tracelnf("go routine is waiting for key %s for %v", key, dS)
-
-			time.Sleep(dS)
+		err := sleepRandomDelay(rdmn, o.RandomDelayTimeDuration, "go routine for key "+key)
+		if err != nil {
+			return nil, []error{err}
 		}
 
 		// Limit handling.
-		if o.Limit > 0 {
-			if atomic.LoadUint64(&resultTracker) > uint64(o.Limit) {
-				break keyLoop
-			}
+		if o.Limit > 0 && atomic.LoadUint64(&resultTracker) > uint64(o.Limit) {
+			break keyLoop
 		}
 
 		// Context error handling.
@@ -503,23 +716,27 @@ keyLoop:
 		// on the SAME goroutine and self-deadlocks (Go mutexes are
 		// not recursive). Hold the lock only for the append, then
 		// release explicitly.
-		if ctx.Err() != nil {
-			errMutex.Lock()
+		if runCtx.Err() != nil {
+			if !o.FailFast || ctx.Err() != nil {
+				errMutex.Lock()
 
-			errs = append(errs, customerror.New(fmt.Sprintf(`context errored before mapping "%+v"`, key)))
-			errMutex.Unlock()
+				errs = append(errs, customerror.New(mapMCtxErroredMsg(o.RedactItemInError, key)))
+				errMutex.Unlock()
+			}
 
 			break keyLoop
 		}
 
 		// Semaphore handling. Same explicit-Unlock discipline as the
 		// ctx-err block above (v1.4.4 Grok-followup deadlock fix).
-		err := sem.Acquire(ctx, 1)
+		err = sem.Acquire(runCtx, 1)
 		if err != nil {
-			errMutex.Lock()
+			if !o.FailFast || ctx.Err() != nil {
+				errMutex.Lock()
 
-			errs = append(errs, customerror.New(fmt.Sprintf(`context timeout before mapping "%+v"`, key)))
-			errMutex.Unlock()
+				errs = append(errs, customerror.New(mapMCtxTimeoutMsg(o.RedactItemInError, key)))
+				errMutex.Unlock()
+			}
 
 			break keyLoop
 		}
@@ -534,58 +751,45 @@ keyLoop:
 			defer sem.Release(1)
 			defer wg.Done()
 
-			mapMWorker(ctx, k, it, f, o, &results, &errs, &errMutex, &resMutex, &resultTracker)
+			mapMWorker(runCtx, k, it, f, o, cancel, &results, &errs, &errMutex, &resMutex, &resultTracker)
 		}(key, item)
 	}
 
-	// See waitForWaitGroupOrCtx godoc above (used by Map). Same rationale
-	// here: a worker goroutine blocked on a leaked downstream goroutine
-	// must NOT hold the caller hostage past ctx.Err(). Snapshot results
-	// AND errs under their respective mutexes on early return to keep
-	// concurrent late-writers race-free against the caller. Regression
-	// tests: TestMapM_StuckChild_CtxFires_ReturnsWithinBound (timing)
-	// and TestMapM_LateWorker_ErrsSliceRaceFree (race).
-	//
-	// v1.4.4 fix: errs is now snapshotted symmetrically with results.
-	// v1.4.3 only snapshotted results, leaving the errs slice header
-	// racy when a late-acquiring worker appends after the parent's
-	// errMutex.Unlock — caught by Grok 4.20 review on UVS v2.0.118.
-	err := waitForWaitGroupOrCtx(ctx, wg)
-	if err != nil {
-		resMutex.Lock()
-		snapshot := make([]Result, len(results))
-		copy(snapshot, results)
-		resMutex.Unlock()
+	if o.WaitOnCancel {
+		wg.Wait()
+	} else {
+		// See waitForWaitGroupOrCtx godoc above (used by Map). Same rationale
+		// here: a worker goroutine blocked on a leaked downstream goroutine
+		// must NOT hold the caller hostage past ctx.Err(). Snapshot results
+		// AND errs under their respective mutexes on early return to keep
+		// concurrent late-writers race-free against the caller. Regression
+		// tests: TestMapM_StuckChild_CtxFires_ReturnsWithinBound (timing)
+		// and TestMapM_LateWorker_ErrsSliceRaceFree (race).
+		//
+		// v1.4.4 fix: errs is now snapshotted symmetrically with results.
+		// v1.4.3 only snapshotted results, leaving the errs slice header
+		// racy when a late-acquiring worker appends after the parent's
+		// errMutex.Unlock — caught by Grok 4.20 review on UVS v2.0.118.
+		err := waitForWaitGroupOrCtx(ctx, wg)
+		if err != nil {
+			resMutex.Lock()
+			snapshot := make([]Result, len(results))
+			copy(snapshot, results)
+			resMutex.Unlock()
 
-		errMutex.Lock()
+			errMutex.Lock()
 
-		errs = append([]error{err}, errs...)
-		errsSnapshot := make([]error, len(errs))
-		copy(errsSnapshot, errs)
-		errMutex.Unlock()
+			errs = append([]error{err}, errs...)
+			errsSnapshot := make([]error, len(errs))
+			copy(errsSnapshot, errs)
+			errMutex.Unlock()
 
-		return RemoveZeroValues(o.RemoveZeroValues, snapshot), errsSnapshot
+			return RemoveZeroValues(o.RemoveZeroValues, snapshot), errsSnapshot
+		}
 	}
 
 	// Write to writer as JSON array if specified.
-	if o.Writer != nil {
-		finalResults := RemoveZeroValues(o.RemoveZeroValues, results)
-
-		resultsBytes, err := json.Marshal(finalResults)
-		if err == nil {
-			_, writeErr := o.Writer.Write(resultsBytes)
-			if writeErr != nil {
-				errMutex.Lock()
-
-				errs = append(errs, customerror.New(
-					"failed to write final results to writer",
-					customerror.WithError(writeErr),
-					customerror.WithTag(Name),
-				))
-				errMutex.Unlock()
-			}
-		}
-	}
+	writeMapMFinalResults(o, results, &errs, &errMutex)
 
 	// Check if context was canceled and prioritize its error.
 	if ctx.Err() != nil {
@@ -611,6 +815,7 @@ func mapMWorker[T any, Result any](
 	item T,
 	f MapMFunc[T, Result],
 	o Option,
+	cancel context.CancelFunc,
 	results *[]Result,
 	errs *[]error,
 	errMutex *sync.Mutex,
@@ -632,50 +837,39 @@ func mapMWorker[T any, Result any](
 		defer errMutex.Unlock()
 
 		*errs = append(*errs, customerror.New(
-			fmt.Sprintf("failed mapping, key %+v", key),
+			mapMFailedMsg(o.RedactItemInError, key),
 			customerror.WithTag(Name),
 			customerror.WithError(err),
 		))
 
+		if cancel != nil {
+			cancel()
+		}
+
 		return
 	}
 
-	// Check limit.
+	resMutex.Lock()
 	if o.Limit > 0 {
 		if atomic.LoadUint64(resultTracker) > uint64(o.Limit) {
+			resMutex.Unlock()
+
 			return
 		}
 	}
 
-	resMutex.Lock()
-
 	*results = append(*results, res)
 
+	atomic.AddUint64(resultTracker, 1)
+
 	// Write to writer if specified.
-	if o.Writer != nil {
-		resBytes, err := json.Marshal(res)
-		if err == nil {
-			_, writeErr := o.Writer.Write(append(resBytes, '\n'))
-			if writeErr != nil {
-				errMutex.Lock()
+	if !writeJSONLine(o.Writer, res, cancel, errs, errMutex) {
+		resMutex.Unlock()
 
-				*errs = append(*errs, customerror.New(
-					"failed to write result to writer",
-					customerror.WithError(writeErr),
-					customerror.WithTag(Name),
-				))
-
-				errMutex.Unlock()
-				resMutex.Unlock()
-
-				return
-			}
-		}
+		return
 	}
 
 	resMutex.Unlock()
-
-	atomic.AddUint64(resultTracker, 1)
 }
 
 // MapDone processes each element in a slice concurrently with early termination support.

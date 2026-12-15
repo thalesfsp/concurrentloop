@@ -26,3 +26,9 @@ func (e Errors) Error() string {
 
 	return strings.Join(errs, ", ")
 }
+
+// Unwrap returns the underlying errors slice so standard library helpers such
+// as errors.Is and errors.As inspect each error in Errors.
+func (e Errors) Unwrap() []error {
+	return []error(e)
+}
